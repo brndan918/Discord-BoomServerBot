@@ -23,7 +23,7 @@ Discord API 可能造成的嚴重影響行為，例如：
 - Python 3.x
 - Discord API
 - 使用套件：
-  - `py-cord`
+  - `discord.py`
 
 > 本專案假設使用者已具備 Discord Bot 開發與權限管理基礎
 
@@ -31,3 +31,4 @@ Discord API 可能造成的嚴重影響行為，例如：
 
 ## 👨‍💻 開發資訊
 - 程式原作者：幻影
+  - PR: brndan918

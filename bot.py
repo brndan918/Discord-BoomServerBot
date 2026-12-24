@@ -260,65 +260,48 @@ async def create_webhook_with_retry(channel):
         await asyncio.sleep(sleep_for)
 
 
-# ---- 洗版：一支 webhook 一個獨立迴圈 ----
+# ---- 洗版：webhook 進來就跟 channel 一起 gather ----
 
-async def spam(channel, wh_task=None):
+async def spam(channel):
     webhooks = []
     acquiring = 0
-    stopped = False
 
-    async def send_loop(wh):
-        while not stopped:
-            try:
-                await wh.send(spam_msg, tts=True)   # 429 由 discord.py 自己睡自己重試
-            except discord.NotFound:
-                if wh in webhooks:
-                    webhooks.remove(wh)
-                print(f"[移除] {channel.name} 的 webhook 失效，重新建立")
-                if not stopped:
-                    asyncio.create_task(acquire())
-                return
-            except (discord.Forbidden, discord.HTTPException):
-                await asyncio.sleep(1.0)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                await asyncio.sleep(1.0)
-
-    async def acquire(pre_task=None, counted=False):
+    async def acquire():
         nonlocal acquiring
-        if not counted:
-            acquiring += 1
+        acquiring += 1
         try:
-            wh = await (pre_task if pre_task is not None else create_webhook_with_retry(channel))
-            if wh is not None and not stopped:
+            wh = await create_webhook_with_retry(channel)
+            if wh is not None:
                 webhooks.append(wh)
                 print(f"[加入] {channel.name} 的 webhook 已加入發送（共 {len(webhooks)} 支）")
-                asyncio.create_task(send_loop(wh))
         finally:
             acquiring -= 1
 
-    # 第一支 webhook 由 on_guild_channel_create 在建立頻道當下就開跑
-    if wh_task is not None:
-        acquiring = 1
-        asyncio.create_task(acquire(wh_task, counted=True))
-    else:
-        asyncio.create_task(acquire())
+    asyncio.create_task(acquire())
 
-    # bot 自己只發第一輪，之後全靠 webhook
-    try:
-        await channel.send(spam_msg, tts=True)
-    except (discord.NotFound, discord.Forbidden):
-        stopped = True
-        return
+    while True:
+        targets = list(webhooks)
+        sends = [channel.send(spam_msg, tts=True)]
+        sends.extend(wh.send(spam_msg, tts=True) for wh in targets)
 
-    # 監控：頻道沒了、或長期零 webhook 就收攤
-    while not stopped:
-        await asyncio.sleep(2)
-        if channel.guild.get_channel(channel.id) is None:
-            stopped = True
+        results = await asyncio.gather(*sends, return_exceptions=True)
+
+        if isinstance(results[0], (discord.NotFound, discord.Forbidden)):
+            print(f"[停止] {channel.name}：{results[0]!r}")
             break
-        if not webhooks and acquiring == 0:
+
+        need_acquire = False
+        for wh, r in zip(targets, results[1:]):
+            if isinstance(r, discord.NotFound):
+                print(f"[移除] {channel.name} 的 webhook 失效，重新建立")
+                if wh in webhooks:
+                    webhooks.remove(wh)
+                need_acquire = True
+            elif isinstance(r, discord.HTTPException) and r.status == 429:
+                await _wait_429(channel.name, r)
+                break
+
+        if need_acquire and acquiring == 0:
             asyncio.create_task(acquire())
 
 
@@ -326,9 +309,7 @@ async def spam(channel, wh_task=None):
 async def on_guild_channel_create(channel):
     if not isinstance(channel, discord.TextChannel):
         return
-    # 頻道一建立就立刻開建 webhook，跟洗版同時進行
-    wh_task = asyncio.create_task(create_webhook_with_retry(channel))
-    asyncio.create_task(spam(channel, wh_task))
+    asyncio.create_task(spam(channel))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,6 @@ import aiohttp
 import discord
 from aiolimiter import AsyncLimiter
 from discord.ext import commands
-from discord.http import Route
 
 # == config ==
 command_prefix = "!"
@@ -21,7 +20,7 @@ webhook_max_attempts = 20
 
 bot_max_rps = 48            # bot 自身請求上限
 webhook_max_rps = 0         # webhook 發送上限，0 = 完全不限
-webhook_create_rps = 0      # webhook 建立節奏，0 = 只靠額度檢查
+webhook_create_rps = 0      # webhook 建立節奏，0 = 只靠各自退避
 
 # ============
 
@@ -53,6 +52,25 @@ async def rate_limited_request(*args, **kwargs):
 
 bot.http.request = rate_limited_request
 # ------------------------------------------------
+
+_tasks = set()
+
+
+def _spawn(coro):
+    """建立 task 並保留參照，避免被 GC 回收。"""
+    task = asyncio.create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
+
+
+def _retry_after(e, default=5.0):
+    """取出 429 的 Retry-After，加上抖動，只給自己用。"""
+    try:
+        wait = float(e.response.headers.get("Retry-After", default))
+    except Exception:
+        wait = default
+    return wait + random.uniform(0.2, 0.6)
 
 
 @bot.event
@@ -125,77 +143,7 @@ async def dall(ctx):
     )
 
 
-# ---- webhook 建立額度：先讀額度，有額度才建立 ----
-
-_wh_create_lock = asyncio.Lock()
-_wh_budget_remaining = None      # None = 尚未知，先放行一支探測
-_wh_budget_reset_at = 0.0        # time.monotonic() 時間點
-
-
-def _webhook_create_route(channel_id):
-    return Route("POST", "/channels/{channel_id}/webhooks", channel_id=channel_id)
-
-
-async def _read_webhook_budget(channel_id):
-    """把伺服器回報的額度讀回來，不額外發請求。"""
-    global _wh_budget_remaining, _wh_budget_reset_at
-    buckets = getattr(bot.http, "_buckets", None)
-    getter = getattr(buckets, "get_bucket", None)
-    if getter is None:
-        return
-    try:
-        try:
-            bucket = await getter(_webhook_create_route(channel_id))
-        except TypeError:
-            bucket = await getter(_webhook_create_route(channel_id), key=None)
-    except Exception:
-        return
-
-    remaining = getattr(bucket, "remaining", None)
-    if remaining is None:
-        return
-    reset_after = float(getattr(bucket, "reset_after", 0.0) or 0.0)
-    _wh_budget_remaining = remaining
-    _wh_budget_reset_at = time.monotonic() + reset_after
-
-
-async def _await_webhook_budget():
-    """沒額度就睡到重置，不去白打一槍。"""
-    global _wh_budget_remaining
-    while True:
-        if _wh_budget_remaining is None or _wh_budget_remaining > 0:
-            return
-        wait = _wh_budget_reset_at - time.monotonic()
-        if wait <= 0:
-            _wh_budget_remaining = None     # 窗口已過，放行一支重新探測
-            return
-        wait += random.uniform(0.2, 0.6)    # 抖動，避免同時醒來
-        print(f"[額度] webhook 建立額度用盡，等 {wait:.2f}s")
-        await asyncio.sleep(wait)
-
-
-def _note_429(e):
-    """把 429 的 Retry-After 當成新的額度窗口記下來。"""
-    global _wh_budget_remaining, _wh_budget_reset_at
-    try:
-        wait = float(e.response.headers.get("Retry-After", 60))
-    except Exception:
-        wait = 60.0
-    _wh_budget_remaining = 0
-    _wh_budget_reset_at = time.monotonic() + wait
-    return wait
-
-
-# ---- webhook ----
-
-async def _wait_429(name, e):
-    try:
-        wait = float(e.response.headers.get("Retry-After", 60))
-    except Exception:
-        wait = 60.0
-    print(f"[429] {name} 等 {wait:.1f}s")
-    await asyncio.sleep(wait)
-
+# ---- webhook 建立：無鎖，429 只影響自己 ----
 
 async def create_webhook_with_retry(channel):
     attempts = 0
@@ -207,45 +155,30 @@ async def create_webhook_with_retry(channel):
 
         sleep_for = 0.0
 
-        async with _wh_create_lock:                 # 一次只送一支
+        try:
             if create_limiter is not None:
-                async with create_limiter:          # 基本節奏
-                    await _await_webhook_budget()   # 有額度才繼續
+                async with create_limiter:
+                    wh = await channel.create_webhook(name=webhook_name)
             else:
-                await _await_webhook_budget()
-
-            if channel.guild.get_channel(channel.id) is None:
-                print(f"[跳過] {channel.name} 已被刪除（等待期間）")
-                return None
-
-            try:
                 wh = await channel.create_webhook(name=webhook_name)
 
-            except discord.RateLimited as e:
-                sleep_for = 0.1
-                print(f"[限流] {channel.name} 等 {_note_429(e):.2f}s")
+        except discord.RateLimited as e:
+            sleep_for = _retry_after(e)
+            print(f"[限流] {channel.name} 等 {sleep_for:.2f}s")
 
-            except discord.Forbidden:
-                print(f"[放棄] {channel.name} 沒有建立 webhook 的權限")
-                return None
+        except discord.Forbidden:
+            print(f"[放棄] {channel.name} 沒有建立 webhook 的權限")
+            return None
 
-            except discord.NotFound:
-                print(f"[跳過] {channel.name} 已消失")
-                return None
+        except discord.NotFound:
+            print(f"[跳過] {channel.name} 已消失")
+            return None
 
-            except discord.HTTPException as e:
-                if e.status == 429:
-                    sleep_for = 0.1
-                    print(f"[限流] {channel.name} 等 {_note_429(e):.2f}s")
-                else:
-                    attempts += 1
-                    if attempts > webhook_max_attempts:
-                        print(f"[放棄] {channel.name} 重試 {attempts} 次仍失敗：{e!r}")
-                        return None
-                    print(f"[重試] {channel.name} {e!r}（第 {attempts} 次）")
-                    sleep_for = 1.0
-
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except discord.HTTPException as e:
+            if e.status == 429:
+                sleep_for = _retry_after(e)
+                print(f"[限流] {channel.name} 等 {sleep_for:.2f}s")
+            else:
                 attempts += 1
                 if attempts > webhook_max_attempts:
                     print(f"[放棄] {channel.name} 重試 {attempts} 次仍失敗：{e!r}")
@@ -253,17 +186,26 @@ async def create_webhook_with_retry(channel):
                 print(f"[重試] {channel.name} {e!r}（第 {attempts} 次）")
                 sleep_for = 1.0
 
-            else:
-                await _read_webhook_budget(channel.id)   # 讀回真實剩餘額度
-                return wh
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            attempts += 1
+            if attempts > webhook_max_attempts:
+                print(f"[放棄] {channel.name} 重試 {attempts} 次仍失敗：{e!r}")
+                return None
+            print(f"[重試] {channel.name} {e!r}（第 {attempts} 次）")
+            sleep_for = 1.0
+
+        else:
+            return wh
 
         await asyncio.sleep(sleep_for)
 
 
-# ---- 洗版：webhook 進來就跟 channel 一起 gather ----
+# ---- 洗版：每支 webhook 各自一條迴圈，誰慢誰卡自己 ----
 
 async def spam(channel):
     webhooks = []
+    cooldowns = {}              # webhook.id -> 冷卻結束時間（monotonic）
+    state = {"stop": False}
     acquiring = 0
 
     async def acquire():
@@ -271,45 +213,76 @@ async def spam(channel):
         acquiring += 1
         try:
             wh = await create_webhook_with_retry(channel)
-            if wh is not None:
+            if wh is not None and not state["stop"]:
                 webhooks.append(wh)
                 print(f"[加入] {channel.name} 的 webhook 已加入發送（共 {len(webhooks)} 支）")
+                _spawn(webhook_loop(wh))
         finally:
             acquiring -= 1
 
-    asyncio.create_task(acquire())
-
-    while True:
-        targets = list(webhooks)
-        sends = [channel.send(spam_msg, tts=True)]
-        sends.extend(wh.send(spam_msg, tts=True) for wh in targets)
-
-        results = await asyncio.gather(*sends, return_exceptions=True)
-
-        if isinstance(results[0], (discord.NotFound, discord.Forbidden)):
-            print(f"[停止] {channel.name}：{results[0]!r}")
-            break
-
-        need_acquire = False
-        for wh, r in zip(targets, results[1:]):
-            if isinstance(r, discord.NotFound):
+    async def webhook_loop(wh):
+        while True:
+            if state["stop"]:
+                return
+            wait = cooldowns.get(wh.id, 0.0) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait + random.uniform(0.02, 0.1))
+                continue
+            try:
+                await wh.send(spam_msg, tts=True)
+            except discord.NotFound:
                 print(f"[移除] {channel.name} 的 webhook 失效，重新建立")
                 if wh in webhooks:
                     webhooks.remove(wh)
-                need_acquire = True
-            elif isinstance(r, discord.HTTPException) and r.status == 429:
-                await _wait_429(channel.name, r)
-                break
+                cooldowns.pop(wh.id, None)
+                if acquiring == 0 and not state["stop"]:
+                    _spawn(acquire())
+                return
+            except discord.Forbidden:
+                print(f"[移除] {channel.name} 的 webhook 沒有權限")
+                if wh in webhooks:
+                    webhooks.remove(wh)
+                cooldowns.pop(wh.id, None)
+                return
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    wait = _retry_after(e)
+                    cooldowns[wh.id] = time.monotonic() + wait
+                    print(f"[限流] {channel.name} 的 webhook 冷卻 {wait:.2f}s")
+                else:
+                    cooldowns[wh.id] = time.monotonic() + 1.0
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                cooldowns[wh.id] = time.monotonic() + 1.0
 
-        if need_acquire and acquiring == 0:
-            asyncio.create_task(acquire())
+    async def channel_loop():
+        while True:
+            if state["stop"]:
+                return
+            try:
+                await channel.send(spam_msg, tts=True)
+            except (discord.NotFound, discord.Forbidden) as e:
+                print(f"[停止] {channel.name}：{e!r}")
+                state["stop"] = True
+                return
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    wait = _retry_after(e)
+                    print(f"[限流] 頻道 {channel.name} 等 {wait:.2f}s")
+                    await asyncio.sleep(wait)
+                else:
+                    await asyncio.sleep(1.0)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                await asyncio.sleep(1.0)
+
+    _spawn(channel_loop())
+    _spawn(acquire())
 
 
 @bot.event
 async def on_guild_channel_create(channel):
     if not isinstance(channel, discord.TextChannel):
         return
-    asyncio.create_task(spam(channel))
+    _spawn(spam(channel))
 
 
 if __name__ == "__main__":
